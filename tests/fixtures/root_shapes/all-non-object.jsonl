@@ -1,0 +1,7 @@
+null
+true
+false
+3
+"text"
+[1]
+[{"type":"user","timestamp":"2026-01-01T00:02:00Z","message":{"content":"synthetic-nonce-bq5946"}},{"type":"assistant","message":{"usage":{"cache_read_input_tokens":999,"cache_creation_input_tokens":888,"input_tokens":777}}}]

@@ -1,0 +1,109 @@
+# cache-warmer configuration
+# Copy to `config` next to cache-warmer.sh and edit. Sourced on every run.
+
+# Master switch. 0 = script exits immediately (timer keeps firing but does nothing).
+# Deliberately DISABLED by default: run `python3 measure-ttl.py` to verify your
+# cache TTL and `./cache-warmer.sh --dry-run` to preview decisions, then set 1.
+ENABLED=0
+
+# Warm window: fork-warm a session only when its cache freshness (last live API
+# activity OR last fork-warm, whichever is newer) is between these ages
+# (minutes). With the 1-hour extended TTL (ENABLE_PROMPT_CACHING_1H=1), the
+# expiry cliff sits around ~55-65 min, so 45-58 refreshes safely before expiry
+# and never pays a full cache re-write on an already-cold session. Verify your
+# own cliff with measure-ttl.py.
+WARM_MIN_AGE=45
+WARM_MAX_AGE=58
+
+# Stop warming a session once the last REAL user message (not tool results,
+# not keepalives) is older than this (minutes). Caps waste at ~4-5 warms
+# after the user walks away.
+MAX_USER_IDLE_MIN=240
+
+# Minimum minutes between warms of the same session (defense in depth;
+# the warm window already implies ~45 min spacing).
+RATELIMIT_MIN=30
+
+# A session that mismatches twice is blacklisted for this many days, then
+# retried (mismatch causes like a binary update or CLAUDE.md edit are transient).
+MISMATCH_COOLDOWN_DAYS=3
+
+# Warm sessions launched with --dangerously-skip-permissions or permission-mode
+# bypassPermissions (including the equals spelling)? The fork is a
+# fully-armed agent in the live cwd; in bypass mode it could act on the
+# keepalive with no approval gate (see README "Armed forks"). Set 0 to skip
+# bypass-permission sessions entirely. Default 1 — the keepalive instructs the
+# fork to take no action, and the prefix must match (so bypass is replicated).
+WARM_BYPASS_SESSIONS=1
+
+# Require at least this many REAL user messages before a session qualifies.
+# Filters one-shot `claude -p` sessions.
+MIN_USER_MSGS=2
+
+# Extended-regex of session IDs to never warm (empty = none).
+# Example: EXCLUDE_SIDS='^(3ed06009|a87a9b6b)'
+EXCLUDE_SIDS=''
+
+# Extended-regex allowlist: if non-empty, ONLY matching session IDs are warmed.
+# Used for controlled testing. Empty = all candidates.
+INCLUDE_ONLY_SIDS=''
+
+# Keepalive text typed into the DISPOSABLE FORK (never the live session).
+# The "[cache-warmer keepalive]" marker is how the user-activity scan excludes
+# keepalives — keep it if you edit this.
+KEEPALIVE_TEXT='[cache-warmer keepalive] No action needed — reply with only: ok'
+
+# Fork lifecycle timeouts (seconds).
+FORK_SPAWN_TIMEOUT=180
+FORK_REPLY_TIMEOUT=120
+
+# Days to keep archived fork transcripts in ~/.cache/cache-warmer/forks/
+# (they are the audit trail for RESULT receipts; never deleted on the spot).
+FORK_RETENTION_DAYS=7
+
+# NOTE: this file is SOURCED as shell code by cache-warmer.sh on every run.
+# Keep it private (chmod 600) and put only KEY=value lines in it.
+
+# ---- v3 (replay-warmer.sh) knobs — ignored by the v2 fork engine ----
+
+# Where prefix-proxy.js writes captures and replay-warmer.sh reads them.
+# ONE setting for both halves — install.sh passes it to the proxy unit and
+# exports it to the warmer unit as CW_CAPTURE_DIR. CW_CAPTURE_DIR overrides
+# config during installation; CW_PRUNE_HOURS likewise overrides PRUNE_HOURS
+# for both units. Re-run install.sh after changing shared settings. If they disagree,
+# both report success and nothing is ever warmed.
+CAPTURE_DIR="$HOME/.cache/prefix-proxy"
+
+# Stop warming once a session's newest captured request is older than this
+# (minutes). The capture is the replay source; past ~4 h the session is done.
+MAX_CAPTURE_AGE_MIN=240
+
+# Minimum HUMAN turns a capture must carry before it qualifies (filters
+# one-shot `claude -p` jobs). Counts user messages whose content is text —
+# assistant tool_use turns and the user-role tool_result turns that answer
+# them do NOT count, so a headless job that made a few tool calls cannot
+# pass by message volume alone. Same semantics as v2's MIN_USER_MSGS.
+MIN_MSGS=3
+
+# Delete captures older than this (hours). Capture bodies hold conversation
+# content — keep the retention window short. Enforced by BOTH prefix-proxy.js
+# (on its own timer, so it survives ENABLED=0 and a warmer that never runs) and
+# replay-warmer.sh.
+PRUNE_HOURS=6
+
+# Seconds of jitter between warms within one run, so multi-session warms don't
+# fire as a burst. The warm window is re-checked AFTER the jitter, so a large
+# value costs skipped warms rather than warms sent outside the window.
+MAX_JITTER=45
+
+# A replay is WARMED only when cache reads cover at least this percentage of
+# total input (cache read + cache creation + uncached input). Values below 80
+# are rejected so a partial hit can never advance last_warm.
+MIN_CACHE_READ_PCT=80
+
+# Retry a non-refusal replay failure inside the still-open warm window rather
+# than relying on the next 10-minute timer tick. At most 2 immediate retries
+# are allowed, and a persisted failure streak stops those retries after the
+# third consecutive failure; a later successful HTTP 200 resets the streak.
+REPLAY_RETRIES=2
+RETRY_BACKOFF_SECONDS=2
