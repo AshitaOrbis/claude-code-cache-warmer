@@ -39,6 +39,13 @@ class Review(unittest.TestCase):
 if [[ $* == *daemon-reload* && ${FAIL_RELOAD:-0} == 1 ]]; then echo "mock reload failure" >&2; exit 1; fi
 if [[ $* == *'enable prefix-proxy.service'* && ${FAIL_ENABLE:-0} == 1 ]]; then echo "mock enable failure" >&2; exit 1; fi
 if [[ $* == *is-active* ]]; then [[ -f "$HOME/active" ]]; exit; fi
+if [[ $* == *'show -p LoadState'* ]]; then
+  if [[ -e "$HOME/.config/systemd/user/prefix-proxy.service" || -f "$HOME/active" ]]; then echo loaded; else echo not-found; fi
+  exit 0
+fi
+if [[ $* == *is-enabled* ]]; then
+  if [[ -e "$HOME/.config/systemd/user/prefix-proxy.service" ]]; then echo disabled; exit 1; else echo not-found; exit 4; fi
+fi
 # What the installer asks about the unit it just started (bq-1971 review fold): a
 # unit is "active" with a MainPID while its process lives. UNIT_STATE / UNIT_PID
 # model a start that lost the port to a proxy launched by hand; UNIT_PID set but
@@ -436,10 +443,15 @@ start() {
 case $cmd in
   is-active) [[ -f $state/$unit.active ]] ;;
   show)
-    if [[ $* == *ActiveState* ]]; then
+    if [[ $* == *LoadState* ]]; then
+      if [[ -e $HOME/.config/systemd/user/prefix-proxy.service || -f $state/$unit.active || -f $state/$unit.enabled ]]; then echo loaded; else echo not-found; fi
+    elif [[ $* == *ActiveState* ]]; then
       if [[ -f $state/$unit.active ]]; then echo active; else echo inactive; fi
     elif [[ -f $state/$unit.active ]]; then echo 4242; else echo 0; fi ;;
-  is-enabled) if [[ -f $state/$unit.enabled ]]; then echo enabled; else echo disabled; exit 1; fi ;;
+  is-enabled)
+    if [[ -f $state/$unit.enabled ]]; then echo enabled
+    elif [[ -e $HOME/.config/systemd/user/prefix-proxy.service || -f $state/$unit.active ]]; then echo disabled; exit 1
+    else echo not-found; exit 4; fi ;;
   enable) touch "$state/$unit.enabled"; if ((now)); then start; fi ;;
   disable)
     if [[ $unit == prefix-proxy.service && ${FAIL_STOP:-0} == 1 ]]; then echo "mock stop failure" >&2; exit 1; fi
@@ -515,6 +527,212 @@ esac''')
                 self.assertIn('did not set', r.stderr)
                 self.assertIn('has not established', r.stderr)
                 self.assertNotIn(route.split('//', 1)[1].rstrip('/'), r.stderr)
+
+    def withdrawal_fixture(self, load='loaded', active='activating', enabled='disabled'):
+        """Model an external unit, including a restart job that disable --now cancels."""
+        state = self.base / f'withdrawal-{len(list(self.base.glob("withdrawal-*")))}'
+        state.mkdir()
+        for name, value in (('load', load), ('active', active), ('enabled', enabled), ('timer', 'active')):
+            (state / name).write_text(value)
+        if active == 'activating':
+            (state / 'restart-pending').touch()
+        external = self.home / '.local/share/systemd/user/prefix-proxy.service'
+        external.parent.mkdir(parents=True, exist_ok=True)
+        if load != 'not-found':
+            r = self.run_shell('source lib/units.sh; render_proxy_unit /usr/bin/node /fixture/prefix-proxy.js 8377 /fixture/captures 6')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            external.write_text(r.stdout)
+        elif external.exists():
+            external.unlink()
+        (self.base / 'calls').write_text('')
+        self.env['WITHDRAWAL_STATE'] = str(state)
+        mock = self.base / 'withdrawal-systemctl.py'
+        mock.write_text('''import os
+from pathlib import Path
+import sys
+
+state = Path(os.environ['WITHDRAWAL_STATE'])
+args = sys.argv[1:]
+with Path(os.environ['CALLS']).open('a') as log:
+    log.write(' '.join(args) + '\\n')
+if args and args[0] == '--user':
+    args = args[1:]
+cmd = args[0]
+unit = next((a for a in args[1:] if a.endswith(('.service', '.timer'))), '')
+phase = 'after' if (state / 'withdrawn').exists() else 'before'
+
+def read(name):
+    return (state / name).read_text()
+
+def write(name, value):
+    (state / name).write_text(value)
+
+def query(name):
+    if os.environ.get('QUERY_PHASE', 'before') == phase:
+        if os.environ.get('QUERY_FAIL') == name and not (state / 'query-failed').exists():
+            (state / 'query-failed').touch()
+            print('mock state query failure', file=sys.stderr)
+            if os.environ.get('QUERY_OUTPUT'):
+                print(os.environ['QUERY_OUTPUT'])
+            sys.exit(42)
+        if os.environ.get('QUERY_UNKNOWN') == name:
+            return os.environ.get('QUERY_OUTPUT', 'future-state')
+    return read(name)
+
+if cmd == 'show':
+    prop = args[args.index('-p') + 1]
+    if prop not in ('LoadState', 'ActiveState'):
+        sys.exit(2)
+    print(query({'LoadState': 'load', 'ActiveState': 'active'}[prop]))
+elif cmd == 'is-active':
+    value = read('timer') if unit == 'cache-warmer.timer' else read('active')
+    if '--quiet' not in args:
+        print(value)
+    sys.exit(0 if value in ('active', 'reloading') else 3)
+elif cmd == 'is-enabled':
+    value = query('enabled')
+    print(value)
+    status = 4 if value == 'not-found' else 1 if value in ('disabled', 'masked', 'masked-runtime', 'linked', 'linked-runtime', 'transient') else 0
+    if os.environ.get('QUERY_PHASE', 'before') == phase and 'QUERY_STATUS' in os.environ:
+        status = int(os.environ['QUERY_STATUS'])
+    sys.exit(status)
+elif cmd == 'disable' and unit == 'prefix-proxy.service':
+    if os.environ.get('FAIL_STOP') == '1':
+        print('mock stop failure', file=sys.stderr)
+        sys.exit(1)
+    (state / 'withdrawn').touch()
+    for name, default in (('load', read('load')), ('active', 'inactive'), ('enabled', 'disabled')):
+        write(name, os.environ.get('AFTER_' + name.upper(), default))
+    if read('active') in ('inactive', 'failed'):
+        (state / 'restart-pending').unlink(missing_ok=True)
+elif cmd == 'stop' and unit == 'cache-warmer.timer':
+    write('timer', 'inactive')
+elif cmd == 'enable' and unit == 'cache-warmer.timer':
+    write('timer', 'active')
+elif cmd != 'daemon-reload':
+    print('unexpected mock command', file=sys.stderr)
+    sys.exit(2)
+''')
+        self.fake('systemctl', f'exec python3 "{mock}" "$@"')
+        self.fake('tmux', 'exit 0')
+        self.config()
+        return state, external
+
+    def assert_withdrawal_failed(self, result, state):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('v2 (fork engine) installed', result.stdout)
+        self.assertEqual((state / 'timer').read_text(), 'inactive')
+        self.assertIn('cache-warmer.timer and it is still stopped', result.stderr)
+        self.assertNotIn('enable --now cache-warmer.timer', (self.base / 'calls').read_text())
+
+    def test_bq_2633_external_states_are_stopped_even_when_not_active(self):
+        for active in ('activating', 'deactivating', 'maintenance', 'refreshing', 'inactive', 'failed', 'active', 'reloading'):
+            with self.subTest(active=active):
+                state, external = self.withdrawal_fixture(active=active)
+                result = self.install('--engine v2 --force-v2')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((state / 'withdrawn').exists(), 'an existing external unit was never stopped')
+                self.assertFalse((state / 'restart-pending').exists(), 'automatic restart is still scheduled')
+                self.assertEqual((state / 'active').read_text(), 'inactive')
+                self.assertEqual((state / 'enabled').read_text(), 'disabled')
+                self.assertTrue(external.exists(), 'only the installer-local unit file may be removed')
+                calls = (self.base / 'calls').read_text()
+                self.assertLess(calls.index('disable --now prefix-proxy.service'), calls.index('enable --now cache-warmer.timer'))
+
+    def test_bq_2633_a_pending_restart_cannot_restore_guard_routing(self):
+        state, _ = self.withdrawal_fixture()
+        directory = self.home / '.cache/prefix-proxy'
+        directory.mkdir(parents=True)
+        (directory / '.health-nonce').write_text('nonce')
+        self.fake('curl', '[[ $(<"$WITHDRAWAL_STATE/active") == active ]] || exit 7\necho nonce')
+        result = self.install('--engine v2 --force-v2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Advance the modeled restart interval; no real service or HTTP call is used.
+        if (state / 'restart-pending').exists():
+            (state / 'active').write_text('active')
+        guard = self.run_shell('source shell-guard.sh; echo "${ANTHROPIC_BASE_URL-unset}"')
+        self.assertEqual(guard.stdout.strip(), 'unset', 'the external proxy restarted and the actual guard routed to it')
+
+    def test_bq_2633_absence_is_established_explicitly(self):
+        state, _ = self.withdrawal_fixture(load='not-found', active='inactive', enabled='not-found')
+        result = self.install('--engine v2 --force-v2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.base / 'calls').read_text()
+        self.assertIn('show -p LoadState --value prefix-proxy.service', calls)
+        self.assertIn('show -p ActiveState --value prefix-proxy.service', calls)
+        self.assertFalse((state / 'withdrawn').exists(), 'an absent unit must not be disabled')
+
+    def test_bq_2633_a_local_unit_is_not_mistaken_for_absence(self):
+        state, _ = self.withdrawal_fixture(load='not-found', active='inactive', enabled='not-found')
+        # Preserve the old installer-local-file safeguard even if the manager's
+        # absence observation is stale pending daemon-reload.
+        units = self.home / '.config/systemd/user'
+        units.mkdir(parents=True)
+        rendered = self.run_shell('source lib/units.sh; render_proxy_unit /usr/bin/node /fixture/proxy.js 8377 /fixture/captures 6')
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        local = units / 'prefix-proxy.service'
+        local.write_text(rendered.stdout)
+        result = self.install('--engine v2 --force-v2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((state / 'withdrawn').exists(), 'an installer-local unit was mistaken for absence')
+        self.assertFalse(local.exists())
+
+    def test_bq_2633_enablement_output_must_agree_with_its_exit_status(self):
+        for phase in ('before', 'after'):
+            for output, status in (('disabled', '0'), ('enabled', '1'), ('not-found', '1'), ('masked', '4')):
+                with self.subTest(phase=phase, output=output, status=status):
+                    state, _ = self.withdrawal_fixture()
+                    result = self.install('--engine v2 --force-v2', QUERY_UNKNOWN='enabled', QUERY_PHASE=phase,
+                                          QUERY_OUTPUT=output, QUERY_STATUS=status)
+                    self.assert_withdrawal_failed(result, state)
+
+    def test_bq_2633_state_query_errors_fail_closed_before_and_after_stop(self):
+        for phase in ('before', 'after'):
+            for query, plausible in (('load', 'loaded'), ('active', 'inactive'), ('enabled', 'disabled')):
+                for output in ('', plausible):
+                    with self.subTest(phase=phase, query=query, output=output):
+                        state, _ = self.withdrawal_fixture()
+                        result = self.install('--engine v2 --force-v2', QUERY_FAIL=query, QUERY_PHASE=phase, QUERY_OUTPUT=output)
+                        self.assert_withdrawal_failed(result, state)
+                        self.assertTrue((state / 'query-failed').exists(), 'the required state was never queried')
+                        self.assertIn('mock state query failure', result.stderr)
+
+    def test_bq_2633_unknown_or_empty_states_fail_closed(self):
+        for phase in ('before', 'after'):
+            for query in ('load', 'active', 'enabled'):
+                for output in ('', 'future-state'):
+                    with self.subTest(phase=phase, query=query, output=output):
+                        state, _ = self.withdrawal_fixture()
+                        result = self.install('--engine v2 --force-v2', QUERY_UNKNOWN=query, QUERY_PHASE=phase, QUERY_OUTPUT=output)
+                        self.assert_withdrawal_failed(result, state)
+
+    def test_bq_2633_shutdown_must_leave_a_quiescent_disabled_unit(self):
+        for key, value in (('FAIL_STOP', '1'), ('AFTER_ACTIVE', 'active'), ('AFTER_ACTIVE', 'activating'),
+                           ('AFTER_ACTIVE', 'reloading'), ('AFTER_ACTIVE', 'deactivating'),
+                           ('AFTER_ACTIVE', 'maintenance'), ('AFTER_ACTIVE', 'refreshing'),
+                           ('AFTER_ENABLED', 'enabled'), ('AFTER_ENABLED', 'enabled-runtime'),
+                           ('AFTER_ENABLED', 'alias'), ('AFTER_ENABLED', 'linked'),
+                           ('AFTER_ENABLED', 'static'), ('AFTER_ENABLED', 'generated')):
+            with self.subTest(key=key, value=value):
+                state, _ = self.withdrawal_fixture(active='active', enabled='enabled')
+                result = self.install('--engine v2 --force-v2', **{key: value})
+                self.assert_withdrawal_failed(result, state)
+
+    def test_bq_2633_known_enablement_states_and_safe_shutdown_states(self):
+        for before in ('disabled', 'enabled', 'enabled-runtime', 'linked', 'linked-runtime', 'alias',
+                       'masked', 'masked-runtime', 'static', 'indirect', 'generated', 'transient'):
+            with self.subTest(before=before):
+                state, _ = self.withdrawal_fixture(enabled=before)
+                result = self.install('--engine v2 --force-v2')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((state / 'withdrawn').exists())
+        for load, active, enabled in (('masked', 'inactive', 'masked'), ('loaded', 'failed', 'disabled'),
+                                     ('loaded', 'inactive', 'masked-runtime'), ('not-found', 'inactive', 'not-found')):
+            with self.subTest(after=(load, active, enabled)):
+                state, _ = self.withdrawal_fixture()
+                result = self.install('--engine v2 --force-v2', AFTER_LOAD=load, AFTER_ACTIVE=active, AFTER_ENABLED=enabled)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((state / 'withdrawn').exists())
 
     def test_bq_1996_config_cannot_overwrite_installer_state(self):
         """bq-1996: config assignments beyond the shared settings stay in the config's own scope"""

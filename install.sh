@@ -238,19 +238,48 @@ else
   # still running there passes its nonce check, and so even a fresh shell went
   # on routing through it and having its requests captured.
   rm -f "$UNIT_DIR/prefix-proxy.settings" "$UNIT_DIR/prefix-proxy.applied"
-  # Enabled counts even when nothing in $UNIT_DIR names the unit: a proxy enabled
-  # from another user unit directory is not running now, but it starts at the
-  # next login and the guard would route to it again.
-  proxy_enabled() {
-    [[ $(systemctl --user is-enabled prefix-proxy.service 2>/dev/null) == enabled* ]]
+  # A negative is-active result is not absence: an external, disabled unit can
+  # be activating with an automatic restart pending (bq-2633). Observe explicit
+  # states, preserving query errors, both before withdrawal and after it.
+  read_proxy_state() {
+    local enabled_status=0
+    proxy_load=$(systemctl --user show -p LoadState --value prefix-proxy.service) || return 1
+    proxy_active=$(systemctl --user show -p ActiveState --value prefix-proxy.service) || return 1
+    case $proxy_load in
+      loaded | masked | not-found) ;;
+      *) return 1 ;;
+    esac
+    case $proxy_active in
+      active | reloading | inactive | failed | activating | deactivating | maintenance | refreshing) ;;
+      *) return 1 ;;
+    esac
+    proxy_enablement=$(systemctl --user is-enabled prefix-proxy.service) || enabled_status=$?
+    # is-enabled intentionally returns nonzero for disabled/masked/linked and
+    # missing units. Accept only documented state/status pairs; an empty answer,
+    # an unknown state, or an error beside plausible stdout is not observation.
+    case "$proxy_enablement:$enabled_status" in
+      enabled:0 | enabled-runtime:0 | alias:0 | static:0 | indirect:0 | generated:0 | transient:0 | \
+        disabled:1 | masked:1 | masked-runtime:1 | linked:1 | linked-runtime:1 | transient:1 | not-found:4) ;;
+      *) return 1 ;;
+    esac
   }
-  if [[ -e $UNIT_DIR/prefix-proxy.service ]] || systemctl --user is-active --quiet prefix-proxy.service ||
-    proxy_enabled; then
+  if ! read_proxy_state; then
+    echo "ERROR: could not determine the load, activity, and enablement of prefix-proxy.service; refusing the v2 switch." >&2
+    exit 1
+  fi
+  # Only a positively absent, inactive, uninstalled unit may skip withdrawal.
+  # Every existing unit is stopped, including failed or disabled external ones.
+  if [[ -e $UNIT_DIR/prefix-proxy.service || -L $UNIT_DIR/prefix-proxy.service ||
+        $proxy_load != not-found || $proxy_active != inactive || $proxy_enablement != not-found ]]; then
     # Stopped and disabled are checked, not assumed: a transition that could not
     # withdraw the proxy is not a completed one, and the exit trap says the timer
     # is still stopped.
     if ! systemctl --user disable --now prefix-proxy.service ||
-      systemctl --user is-active --quiet prefix-proxy.service || proxy_enabled; then
+      ! read_proxy_state ||
+      [[ $proxy_active != inactive && $proxy_active != failed ]] ||
+      [[ $proxy_enablement != disabled && $proxy_enablement != masked &&
+         $proxy_enablement != masked-runtime && $proxy_enablement != not-found &&
+         $proxy_enablement != transient ]]; then
       echo "ERROR: could not stop and disable prefix-proxy.service, the v3 capture proxy; it may still be capturing the sessions routed through it. Stop it with 'systemctl --user disable --now prefix-proxy.service', then re-run this install." >&2
       exit 1
     fi
