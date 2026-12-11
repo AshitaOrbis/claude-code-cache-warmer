@@ -420,13 +420,10 @@ if [[ ${SS_NO_OWNER:-0} == 1 ]]; then printf '%s\\n' "$line"; else printf '%s us
                 self.install(args, settings_tmp=str(decoy), **env)
                 self.assertTrue(decoy.exists(), 'an inherited settings_tmp was deleted')
 
-    def test_bq_2558_a_v2_switch_withdraws_the_capture_proxy(self):
-        """bq-2558: switching v3 to v2 stops the capture proxy a fresh shell would otherwise route to"""
+    def fake_unit_manager(self):
         # One state file per unit. The shared double in setUp keeps a single active marker for
         # every unit, so it cannot tell a stopped timer from a running proxy — and the proxy's
         # own lifecycle is what this finding is about.
-        state = self.home / 'unit-state'
-        units = self.home / '.config/systemd/user'
         self.fake('systemctl', '''echo "$*" >> "$CALLS"
 state=$HOME/unit-state
 mkdir -p "$state"
@@ -463,6 +460,12 @@ esac''')
         # The proxy answers its nonce only while it is running, as the real one does.
         self.fake('curl', '[[ -f $HOME/unit-state/prefix-proxy.service.active ]] || exit 7\necho nonce')
         self.fake('tmux', 'exit 0')
+
+    def test_bq_2558_a_v2_switch_withdraws_the_capture_proxy(self):
+        """bq-2558: switching v3 to v2 stops the capture proxy a fresh shell would otherwise route to"""
+        self.fake_unit_manager()
+        state = self.home / 'unit-state'
+        units = self.home / '.config/systemd/user'
         proxy = lambda s: (state / f'prefix-proxy.service.{s}').exists()
         report = 'source shell-guard.sh; echo "${ANTHROPIC_BASE_URL-unset}"'
         v2 = '--engine v2 --force-v2'
@@ -508,6 +511,65 @@ esac''')
         r = self.install(v2)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(proxy('enabled'), 'a proxy enabled from another unit directory survived the switch to v2')
+
+    def test_bq_2634_v2_cannot_defer_restart(self):
+        """bq-2634: reject v2 deferral before touching a running v3 installation"""
+        self.fake_unit_manager()
+        units = self.home / '.config/systemd/user'
+        state = self.home / 'unit-state'
+        calls = self.base / 'calls'
+        config = self.repo / 'config'
+        paths = [config, self.home / 'config-was-sourced']
+        paths += [units / name for name in (
+            'cache-warmer.service', 'cache-warmer.timer', 'prefix-proxy.service',
+            'prefix-proxy.applied', 'prefix-proxy.settings')]
+        paths += [state / f'{unit}.{flag}'
+                  for unit in ('cache-warmer.timer', 'prefix-proxy.service')
+                  for flag in ('active', 'enabled')]
+
+        def snapshot():
+            return {str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                    if p.exists() else None for p in paths}
+
+        for version, force in (('2.1.197', ''), ('2.1.200', ' --force-v2')):
+            for args in ('--engine v2 --defer-restart', '--defer-restart --engine=v2'):
+                for configured in (True, False):
+                    with self.subTest(version=version, args=args, configured=configured):
+                        (self.home / 'config-was-sourced').unlink(missing_ok=True)
+                        self.config()
+                        baseline = self.install()
+                        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+                        self.assertTrue(all((state / f'{unit}.{flag}').exists()
+                                            for unit in ('cache-warmer.timer', 'prefix-proxy.service')
+                                            for flag in ('active', 'enabled')))
+                        if configured:
+                            # Config is executable shell: even sourcing it would be too late.
+                            self.config('touch "$HOME/config-was-sourced"\n')
+                        else:
+                            config.unlink()
+                        self.fake('claude', f'echo version-query >> "$CALLS"; echo {version}')
+                        calls.write_text('')
+                        before = snapshot()
+                        result = self.install(args + force)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn('--defer-restart', result.stderr)
+                        self.assertIn('--engine v2', result.stderr)
+                        self.assertIn('requires stopping the proxy', result.stderr)
+                        self.assertNotIn('installed', result.stdout)
+                        self.assertEqual(snapshot(), before, 'rejection changed installation state')
+                        self.assertEqual(calls.read_text(), '', 'rejection ran a tool or queried systemd')
+                        self.assertEqual(sorted(units.glob('.prefix-proxy.settings*')), [])
+
+    def test_bq_2634_v2_deferral_does_not_create_installation_state(self):
+        """bq-2634: the invalid combination also leaves a fresh installation untouched"""
+        self.fake('tmux', 'exit 0')
+        self.fake('claude', 'echo version-query >> "$CALLS"; echo 2.1.200')
+        result = self.install('--engine=v2 --force-v2 --defer-restart')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('requires stopping the proxy', result.stderr)
+        self.assertFalse((self.repo / 'config').exists())
+        self.assertFalse((self.home / '.config').exists())
+        self.assertFalse((self.base / 'calls').exists(), 'rejection ran a tool or queried systemd')
 
     def test_bq_2559_an_unowned_route_gets_no_capture_assurance(self):
         """bq-2559: a route the guard did not set is kept without a claim about whether it is captured"""

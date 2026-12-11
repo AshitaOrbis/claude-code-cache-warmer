@@ -3,7 +3,7 @@
 #
 #   ./install.sh                 # install the v3 REPLAY engine (default)
 #   ./install.sh --engine v2     # install the legacy v2 FORK engine
-#   ./install.sh --defer-restart # stage updates; leave an active proxy running
+#   ./install.sh --defer-restart # stage v3 updates; leave an active proxy running
 #   ./install.sh --uninstall     # stop + remove units (repo files untouched)
 #
 # v3 (default) installs TWO units:
@@ -78,6 +78,14 @@ case $ENGINE in
     exit 2
     ;;
 esac
+
+# A v2 migration withdraws the proxy, so it cannot preserve active connections.
+# Reject this combination before discovering tools or changing any install state.
+if [[ $ENGINE == v2 ]] && ((DEFER_RESTART)); then
+  echo "ERROR: --defer-restart cannot be used with --engine v2." >&2
+  echo "       The current v2 migration requires stopping the proxy." >&2
+  exit 2
+fi
 
 # Resolve absolute tool paths NOW, in the installer's interactive shell. The
 # service runs in systemd's user-service environment, whose PATH usually differs

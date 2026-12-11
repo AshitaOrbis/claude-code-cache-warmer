@@ -111,6 +111,9 @@ and verifies its capture-directory nonce before starting the timer. An older
 installation without an applied fingerprint gets one restart to establish it. Use
 `./install.sh --defer-restart` to stage changes with the timer stopped; it reports
 "restart required" until a later ordinary install applies and verifies them.
+Deferral supports only v3 updates: `--engine v2 --defer-restart` is rejected before
+changing installation state, even with `--force-v2`, because the current v2
+migration requires stopping the proxy.
 
 Installed units:
 
